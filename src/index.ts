@@ -26,6 +26,7 @@ import { registerResources } from "./resources/index.js";
 import { registerPrompts } from "./prompts/index.js";
 import { loadCredentials, isExpired } from "./auth/store.js";
 import { refreshAccessToken, getOAuthConfigFromEnv } from "./auth/oauth.js";
+import { OuraTokenManager } from "./auth/oura-token-manager.js";
 
 // Read version from package.json
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -121,11 +122,10 @@ const accessToken = await getAccessToken();
 if (!accessToken && !useHttpTransport) {
   console.error(
     "Error: No Oura credentials found.\n\n" +
-      "Option 1: Set OURA_ACCESS_TOKEN environment variable\n" +
-      "  Get your token at: https://cloud.ouraring.com/personal-access-tokens\n\n" +
-      "Option 2: Authenticate via OAuth\n" +
-      "  Run: npx oura-ring-mcp auth\n" +
-      "  (Requires OURA_CLIENT_ID and OURA_CLIENT_SECRET)"
+      "Authenticate via OAuth (Oura personal access tokens were retired in Dec 2025):\n" +
+      "  1. Create an app at https://cloud.ouraring.com/oauth/applications\n" +
+      "  2. Set OURA_CLIENT_ID and OURA_CLIENT_SECRET\n" +
+      "  3. Run: npx oura-ring-mcp auth"
   );
   process.exit(1);
 }
@@ -133,7 +133,7 @@ if (!accessToken && !useHttpTransport) {
 if (!accessToken && useHttpTransport) {
   console.error(
     "Warning: No Oura credentials found. Server will start but API calls will fail.\n" +
-      "Set OURA_ACCESS_TOKEN environment variable to enable data access."
+      "Authorize through the Claude.ai connector (OAuth) to enable data access."
   );
 }
 
@@ -143,6 +143,18 @@ const server = new McpServer({
 });
 
 const ouraClient = new OuraClient({ accessToken: accessToken ?? "" });
+
+// Remote/HTTP mode: use a refreshing token manager so the connector keeps
+// working across Oura access-token expiry and server restarts.
+let tokenManager: OuraTokenManager | undefined;
+if (useHttpTransport) {
+  const oauthConfig = getOAuthConfigFromEnv();
+  if (oauthConfig) {
+    tokenManager = new OuraTokenManager(oauthConfig);
+    const manager = tokenManager;
+    ouraClient.setTokenProvider((force) => manager.getAccessToken(force));
+  }
+}
 
 // Register all tools, resources, and prompts with the server
 registerTools(server, ouraClient);
@@ -157,7 +169,7 @@ async function main() {
   if (useHttpTransport) {
     // HTTP transport for remote deployment
     const { startHttpServer } = await import("./transports/http.js");
-    await startHttpServer(server, { ouraClient });
+    await startHttpServer(server, { ouraClient, tokenManager });
   } else {
     // Stdio transport for local use (Claude Desktop)
     const transport = new StdioServerTransport();

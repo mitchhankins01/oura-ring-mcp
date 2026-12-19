@@ -7,8 +7,18 @@ import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const CONFIG_DIR = join(homedir(), ".oura-mcp");
-const CREDENTIALS_FILE = join(CONFIG_DIR, "credentials.json");
+/**
+ * Directory for persisted auth state. Defaults to ~/.oura-mcp.
+ * For remote deployments (e.g. Railway), set OURA_MCP_DATA_DIR to a mounted
+ * volume path (e.g. /data) so tokens survive redeploys and restarts.
+ */
+export function getDataDir(): string {
+  return process.env.OURA_MCP_DATA_DIR || join(homedir(), ".oura-mcp");
+}
+
+function getCredentialsFile(): string {
+  return join(getDataDir(), "credentials.json");
+}
 
 export interface OuraCredentials {
   access_token: string;
@@ -21,7 +31,7 @@ export interface OuraCredentials {
  * Ensure the config directory exists
  */
 async function ensureConfigDir(): Promise<void> {
-  await fs.mkdir(CONFIG_DIR, { recursive: true });
+  await fs.mkdir(getDataDir(), { recursive: true });
 }
 
 /**
@@ -30,7 +40,7 @@ async function ensureConfigDir(): Promise<void> {
  */
 export async function loadCredentials(): Promise<OuraCredentials | null> {
   try {
-    const data = await fs.readFile(CREDENTIALS_FILE, "utf-8");
+    const data = await fs.readFile(getCredentialsFile(), "utf-8");
     const credentials = JSON.parse(data) as OuraCredentials;
 
     // Validate required fields
@@ -50,11 +60,14 @@ export async function loadCredentials(): Promise<OuraCredentials | null> {
  */
 export async function saveCredentials(credentials: OuraCredentials): Promise<void> {
   await ensureConfigDir();
-  await fs.writeFile(
-    CREDENTIALS_FILE,
-    JSON.stringify(credentials, null, 2),
-    { mode: 0o600 } // Read/write for owner only
-  );
+  // Write atomically (tmp + rename) so a crash mid-write can't corrupt the
+  // only copy of a single-use refresh token.
+  const file = getCredentialsFile();
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(credentials, null, 2), {
+    mode: 0o600, // Read/write for owner only
+  });
+  await fs.rename(tmp, file);
 }
 
 /**
@@ -62,7 +75,7 @@ export async function saveCredentials(credentials: OuraCredentials): Promise<voi
  */
 export async function clearCredentials(): Promise<void> {
   try {
-    await fs.unlink(CREDENTIALS_FILE);
+    await fs.unlink(getCredentialsFile());
   } catch {
     // File doesn't exist, that's fine
   }
@@ -79,5 +92,5 @@ export function isExpired(credentials: OuraCredentials, bufferMs = 60000): boole
  * Get the credentials file path (for display to user)
  */
 export function getCredentialsPath(): string {
-  return CREDENTIALS_FILE;
+  return getCredentialsFile();
 }

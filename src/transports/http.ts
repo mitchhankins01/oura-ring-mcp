@@ -28,6 +28,14 @@ import {
   type OuraMcpOAuthProviderOptions,
 } from "../auth/mcp-oauth-provider.js";
 import type { OuraClient } from "../client.js";
+import { join } from "node:path";
+import { getDataDir } from "../auth/store.js";
+import type { OuraTokenManager } from "../auth/oura-token-manager.js";
+import {
+  getLegalOptions,
+  renderPrivacyPolicy,
+  renderTermsOfService,
+} from "../legal.js";
 
 // ─────────────────────────────────────────────────────────────
 // Types
@@ -42,6 +50,8 @@ export interface HttpTransportOptions {
   stateless?: boolean;
   /** OuraClient instance to update when OAuth tokens are obtained */
   ouraClient?: OuraClient;
+  /** Persists and refreshes Oura tokens obtained via OAuth */
+  tokenManager?: OuraTokenManager;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -70,6 +80,7 @@ export async function startHttpServer(
   const secret = options.secret ?? process.env.MCP_SECRET;
   const stateless = options.stateless ?? true;
   const ouraClient = options.ouraClient;
+  const tokenManager = options.tokenManager;
 
   const baseUrl = resolveBaseUrl(port);
 
@@ -113,6 +124,15 @@ export async function startHttpServer(
     res.json({ status: "ok", service: "oura-mcp" });
   });
 
+  // Legal pages (public; Oura requires ToS + privacy URLs for OAuth apps)
+  const legalOptions = getLegalOptions(baseUrl.origin);
+  app.get("/privacy", (_req, res) => {
+    res.type("html").send(renderPrivacyPolicy(legalOptions));
+  });
+  app.get("/terms", (_req, res) => {
+    res.type("html").send(renderTermsOfService(legalOptions));
+  });
+
   // ── OAuth Setup ──────────────────────────────────────────
 
   if (!hasOuraOAuth) {
@@ -147,7 +167,12 @@ export async function startHttpServer(
       ouraClientId: ouraClientId!,
       ouraClientSecret: ouraClientSecret!,
       staticSecret: secret,
-      onOuraTokens: (accessToken, _refreshToken) => {
+      stateFile: join(getDataDir(), "mcp-state.json"),
+      onOuraTokens: async (accessToken, refreshToken, expiresIn) => {
+        // Persist BEFORE use: Oura refresh tokens are single-use
+        if (tokenManager) {
+          await tokenManager.storeTokens(accessToken, refreshToken, expiresIn);
+        }
         if (ouraClient) {
           ouraClient.setAccessToken(accessToken);
           console.error("OuraClient updated with new OAuth token");
