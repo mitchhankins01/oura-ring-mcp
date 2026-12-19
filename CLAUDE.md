@@ -127,7 +127,7 @@ Pre-defined templates that guide Claude through common health analysis tasks:
 ## Notes
 
 - When using cURL, load the token in .env
-- Oura PAT tokens deprecated soon → Phase 4a adds OAuth CLI flow
+- Oura PATs were retired in Dec 2025 → OAuth only (CLI flow locally, Oura-proxy OAuth remotely)
 - Data syncs when user opens Oura app - "no data" often means ring hasn't synced
 - Sleep data is attributed to the day you woke up, not when you fell asleep
 - Use Zod for API response validation—define schema once, get types with `z.infer<typeof schema>`
@@ -175,11 +175,13 @@ Pre-defined templates that guide Claude through common health analysis tasks:
   - Proxies OAuth through Oura (user authenticates with their Oura account)
   - Dynamic client registration (RFC 7591) + PKCE (S256)
   - `/authorize` → Oura OAuth → `/oauth/callback` → client redirect
-  - In-memory MCP token store (access + refresh tokens)
+  - MCP token store (hashed access + refresh tokens), file-backed when `OURA_MCP_DATA_DIR` is set (`mcp-state.json`)
   - Backward-compatible with MCP_SECRET bearer auth
 - [x] Deploy OAuth update to Railway and test with Claude.ai connector
   - MCP endpoint at root `/` (Claude.ai expects `/.well-known/oauth-protected-resource` without path suffix)
   - Also supports `/mcp` for backward compatibility
+- [x] Persist MCP + Oura tokens (Railway Volume via `OURA_MCP_DATA_DIR`), auto-refresh Oura tokens (single-use refresh tokens, de-duplicated), retry once on 401
+- [x] Built-in `/terms` and `/privacy` pages (Oura now requires ToS + privacy URLs for OAuth apps); configure with `LEGAL_OPERATOR_NAME` / `LEGAL_CONTACT_EMAIL`
 - [ ] Mobile access when Claude app supports MCP
 
 ### Phase 5: Advanced Analytics & Integrations (Future)
@@ -190,7 +192,7 @@ Pre-defined templates that guide Claude through common health analysis tasks:
 - [ ] Integration with other health data sources (Apple Health, Fitbit, Garmin)
 - [ ] Predictive insights (e.g., illness prediction from temperature trends)
 
-**Current status:** Phase 4b complete. Railway deployed with OAuth 2.1 auth (Oura proxy), Claude.ai connector working. 27 tools, 7 resources, 7 prompts, 325 tests.
+**Current status:** Phase 4b complete. Railway deployed with OAuth 2.1 auth (Oura proxy), persisted + auto-refreshed tokens, Claude.ai connector working. 27 tools, 7 resources, 7 prompts, 339 tests.
 
 ## Key Files
 
@@ -199,7 +201,9 @@ Pre-defined templates that guide Claude through common health analysis tasks:
 - `src/tools/index.ts` - Tool definitions (schemas) and handlers
 - `src/auth/cli.ts` - OAuth CLI flow (auth, logout, status commands)
 - `src/auth/oauth.ts` - OAuth2 helpers (authorization URL, token exchange, refresh)
-- `src/auth/store.ts` - Credential storage (~/.oura-mcp/credentials.json)
+- `src/auth/store.ts` - Credential storage (`$OURA_MCP_DATA_DIR` or ~/.oura-mcp, credentials.json)
+- `src/auth/oura-token-manager.ts` - Remote-mode Oura token refresh + persistence
+- `src/legal.ts` - Terms of Service / Privacy Policy page templates
 - `src/utils/formatters.ts` - Convert seconds to hours, format scores, etc.
 - `src/utils/analysis.ts` - Statistical analysis utilities (Phase 3 foundation)
 - `src/auth/mcp-oauth-provider.ts` - MCP OAuth 2.1 server provider (Phase 4b)
@@ -418,64 +422,14 @@ Then restart Claude Desktop.
 
 ## Remote Deployment (Railway)
 
-Deploy the MCP server for remote access (e.g., from mobile Claude when supported).
+See README "Remote Deployment (Railway)" for the full walkthrough. Summary: deploy from GitHub, generate a domain, mount a Volume at `/data`, create an Oura OAuth app (redirect `{BASE_URL}/oauth/callback`, ToS `{BASE_URL}/terms`, privacy `{BASE_URL}/privacy`), set `OURA_CLIENT_ID`, `OURA_CLIENT_SECRET`, `OURA_MCP_DATA_DIR=/data`, `LEGAL_OPERATOR_NAME`, `LEGAL_CONTACT_EMAIL`, then add `{BASE_URL}` as a custom connector in Claude.ai.
 
-**1. Prerequisites:**
-- Railway account (https://railway.app)
-- Oura PAT token (https://cloud.ouraring.com/personal-access-tokens)
-- Generate a secret: `openssl rand -base64 32`
-
-**2. Deploy to Railway:**
-```bash
-# Install Railway CLI
-npm install -g @railway/cli
-
-# Login and deploy
-railway login
-railway init
-railway up
-```
-
-**3. Set Environment Variables** (in Railway dashboard):
-```
-OURA_ACCESS_TOKEN=your_oura_pat_token
-MCP_SECRET=your_random_secret_here
-NODE_ENV=production
-```
-
-**4. Configure Claude Desktop for Remote:**
-```json
-{
-  "mcpServers": {
-    "oura-remote": {
-      "url": "https://your-app.railway.app/mcp",
-      "headers": {
-        "Authorization": "Bearer your_random_secret_here"
-      }
-    }
-  }
-}
-```
-
-**Local Testing:**
-```bash
-# Test HTTP transport locally
-MCP_SECRET=test-secret pnpm start:http
-
-# Test health endpoint
-curl http://localhost:3000/health
-
-# Test with auth
-curl -X POST http://localhost:3000/mcp \
-  -H "Authorization: Bearer test-secret" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{}},"id":1}'
-```
+**Token persistence:** Oura refresh tokens are single-use. `OuraTokenManager` persists the rotated token before use and de-duplicates concurrent refreshes; `OuraClient` retries once on 401 via its token provider. Without a persistent volume, every redeploy forces re-authorization.
 
 ## Oura API Reference
 
 - Docs: https://cloud.ouraring.com/v2/docs
-- Get token: https://cloud.ouraring.com/personal-access-tokens
+- Create OAuth app: https://cloud.ouraring.com/oauth/applications (PATs retired Dec 2025)
 - Rate limit: 5000 requests per 5 minutes
 - All durations are in **seconds** (we convert to hours/minutes for display)
 
@@ -494,13 +448,7 @@ curl -X POST http://localhost:3000/mcp \
 
 ## Auth Strategy
 
-**Option 1: Personal Access Token (simplest)**
-```bash
-export OURA_ACCESS_TOKEN=your_token_here
-# Get token at: https://cloud.ouraring.com/personal-access-tokens
-```
-
-**Option 2: OAuth CLI Flow (Phase 4a - implemented)**
+**OAuth CLI flow (Phase 4a - implemented)**
 
 First, create an OAuth app at https://cloud.ouraring.com/oauth/applications, then:
 ```bash
@@ -513,7 +461,7 @@ npx oura-ring-mcp logout   # Clear stored credentials
 ```
 Credentials saved to `~/.oura-mcp/credentials.json`. Server auto-refreshes expired tokens.
 
-**Option 3: Remote via Claude.ai connector (Phase 4b - implemented)**
+**Remote via Claude.ai connector (Phase 4b - implemented)**
 
 The HTTP transport proxies OAuth through Oura — users authenticate directly with Oura:
 - Server runs on Railway (or any host) with `--http` flag
@@ -522,7 +470,7 @@ The HTTP transport proxies OAuth through Oura — users authenticate directly wi
 - `/authorize` redirects to Oura OAuth → user authorizes → Oura redirects to `/oauth/callback`
 - Server exchanges Oura code for tokens, then redirects back to Claude.ai
 - No PAT needed — the server gets Oura tokens via the OAuth flow
-- `MCP_SECRET` env var is also accepted as a static bearer token (requires `OURA_ACCESS_TOKEN`)
+- `MCP_SECRET` env var is also accepted as a static bearer token (API calls still need the OAuth flow completed once)
 
 Required env vars for OAuth:
 - `OURA_CLIENT_ID` - From Oura OAuth app

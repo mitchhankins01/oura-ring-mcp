@@ -213,7 +213,7 @@ describe("OuraMcpOAuthProvider", () => {
 
       await providerWithCallback.handleOuraCallback("code", ouraState);
 
-      expect(onOuraTokens).toHaveBeenCalledWith("oura-token", "oura-refresh");
+      expect(onOuraTokens).toHaveBeenCalledWith("oura-token", "oura-refresh", 86400);
     });
 
     it("should throw for invalid state", async () => {

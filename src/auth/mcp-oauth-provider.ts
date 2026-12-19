@@ -20,7 +20,14 @@
  * For backward compatibility, MCP_SECRET is still accepted as a static
  * bearer token (requires OURA_ACCESS_TOKEN env var for API calls).
  */
-import { randomUUID, randomBytes } from "node:crypto";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
+import {
+  readFileSync,
+  writeFileSync,
+  renameSync,
+  mkdirSync,
+} from "node:fs";
+import { dirname } from "node:path";
 import { Response } from "express";
 import type {
   OAuthServerProvider,
@@ -102,8 +109,27 @@ export interface OuraMcpOAuthProviderOptions {
   ouraClientSecret: string;
   /** Optional static secret for backward compat (MCP_SECRET) */
   staticSecret?: string;
-  /** Called when new Oura tokens are obtained via OAuth */
-  onOuraTokens?: (accessToken: string, refreshToken: string) => void;
+  /**
+   * Called when new Oura tokens are obtained via OAuth. Awaited, so the
+   * caller can persist the (single-use) refresh token before we continue.
+   */
+  onOuraTokens?: (
+    accessToken: string,
+    refreshToken: string,
+    expiresIn?: number
+  ) => void | Promise<void>;
+  /**
+   * Optional JSON file for persisting registered clients and issued MCP
+   * tokens, so connectors survive restarts/redeploys. Tokens are stored as
+   * SHA-256 hashes. If omitted, state is in-memory only.
+   */
+  stateFile?: string;
+}
+
+interface PersistedState {
+  clients: OAuthClientInformationFull[];
+  accessTokens: Array<[string, TokenEntry]>;
+  refreshTokens: Array<[string, RefreshTokenEntry]>;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -121,7 +147,8 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   private ouraClientSecret: string;
   private callbackUrl: string;
   private staticSecret: string | undefined;
-  private onOuraTokens?: (accessToken: string, refreshToken: string) => void;
+  private onOuraTokens?: OuraMcpOAuthProviderOptions["onOuraTokens"];
+  private stateFile: string | undefined;
 
   constructor(options: OuraMcpOAuthProviderOptions) {
     this.ouraClientId = options.ouraClientId;
@@ -129,6 +156,59 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     this.callbackUrl = new URL("/oauth/callback", options.baseUrl).toString();
     this.staticSecret = options.staticSecret;
     this.onOuraTokens = options.onOuraTokens;
+    this.stateFile = options.stateFile;
+    this.loadState();
+  }
+
+  // ── Persistence ────────────────────────────────────────────
+
+  private hashToken(token: string): string {
+    return createHash("sha256").update(token).digest("hex");
+  }
+
+  private loadState(): void {
+    if (!this.stateFile) return;
+    try {
+      const state = JSON.parse(
+        readFileSync(this.stateFile, "utf-8")
+      ) as PersistedState;
+      const now = Math.floor(Date.now() / 1000);
+      for (const client of state.clients ?? []) {
+        this.clients.set(client.client_id, client);
+      }
+      for (const [hash, entry] of state.accessTokens ?? []) {
+        if (entry.expiresAt >= now) this.accessTokens.set(hash, entry);
+      }
+      for (const [hash, entry] of state.refreshTokens ?? []) {
+        this.refreshTokens.set(hash, entry);
+      }
+      console.error(
+        `Loaded MCP auth state: ${this.clients.size} client(s), ` +
+          `${this.refreshTokens.size} refresh token(s)`
+      );
+    } catch {
+      // No state file yet (first run) or unreadable — start fresh
+    }
+  }
+
+  private saveState(): void {
+    if (!this.stateFile) return;
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      const state: PersistedState = {
+        clients: [...this.clients.values()],
+        accessTokens: [...this.accessTokens.entries()].filter(
+          ([, e]) => e.expiresAt >= now
+        ),
+        refreshTokens: [...this.refreshTokens.entries()],
+      };
+      mkdirSync(dirname(this.stateFile), { recursive: true });
+      const tmp = `${this.stateFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+      renameSync(tmp, this.stateFile);
+    } catch (error) {
+      console.error("Failed to persist MCP auth state:", error);
+    }
   }
 
   // ── Client Registration Store ──────────────────────────────
@@ -154,6 +234,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
           client_id_issued_at: Math.floor(Date.now() / 1000),
         };
         self.clients.set(clientId, client);
+        self.saveState();
         console.error(`OAuth client registered: ${clientId}`);
         return client;
       },
@@ -217,7 +298,11 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
 
     // Notify the server to update the OuraClient with the new token
     if (this.onOuraTokens) {
-      this.onOuraTokens(ouraTokens.access_token, ouraTokens.refresh_token);
+      await this.onOuraTokens(
+        ouraTokens.access_token,
+        ouraTokens.refresh_token,
+        ouraTokens.expires_in
+      );
     }
 
     // Generate our own auth code for the MCP client (Claude.ai)
@@ -290,13 +375,13 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     _resource?: URL
   ): Promise<OAuthTokens> {
-    const entry = this.refreshTokens.get(refreshToken);
+    const entry = this.refreshTokens.get(this.hashToken(refreshToken));
     if (!entry || entry.clientId !== client.client_id) {
       throw new Error("Invalid refresh token");
     }
 
     // Rotate refresh token
-    this.refreshTokens.delete(refreshToken);
+    this.refreshTokens.delete(this.hashToken(refreshToken));
 
     return this.issueTokenPair(client.client_id, scopes || entry.scopes);
   }
@@ -313,13 +398,13 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
       };
     }
 
-    const entry = this.accessTokens.get(token);
+    const entry = this.accessTokens.get(this.hashToken(token));
     if (!entry) {
       throw new Error("Invalid access token");
     }
 
     if (entry.expiresAt < Math.floor(Date.now() / 1000)) {
-      this.accessTokens.delete(token);
+      this.accessTokens.delete(this.hashToken(token));
       throw new Error("Access token expired");
     }
 
@@ -337,8 +422,9 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     _client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest
   ): Promise<void> {
-    this.accessTokens.delete(request.token);
-    this.refreshTokens.delete(request.token);
+    this.accessTokens.delete(this.hashToken(request.token));
+    this.refreshTokens.delete(this.hashToken(request.token));
+    this.saveState();
   }
 
   // ── Private Helpers ────────────────────────────────────────
@@ -347,16 +433,17 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     const accessToken = randomBytes(32).toString("hex");
     const refreshToken = randomBytes(32).toString("hex");
 
-    this.accessTokens.set(accessToken, {
+    this.accessTokens.set(this.hashToken(accessToken), {
       clientId,
       scopes,
       expiresAt: Math.floor(Date.now() / 1000) + ACCESS_TOKEN_TTL_S,
     });
 
-    this.refreshTokens.set(refreshToken, {
+    this.refreshTokens.set(this.hashToken(refreshToken), {
       clientId,
       scopes,
     });
+    this.saveState();
 
     return {
       access_token: accessToken,
@@ -372,6 +459,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
   private async exchangeOuraCode(code: string): Promise<{
     access_token: string;
     refresh_token: string;
+    expires_in: number;
   }> {
     const response = await fetch(OURA_TOKEN_URL, {
       method: "POST",
@@ -405,6 +493,7 @@ export class OuraMcpOAuthProvider implements OAuthServerProvider {
     return {
       access_token: data.access_token,
       refresh_token: data.refresh_token,
+      expires_in: data.expires_in,
     };
   }
 }

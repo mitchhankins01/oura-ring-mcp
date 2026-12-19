@@ -35,16 +35,13 @@ npx oura-ring-mcp
 
 ### 2. Authenticate with Oura
 
-**Option A: Personal Access Token (simpler)**
+> Oura retired personal access tokens in December 2025, so OAuth is now required.
 
-1. Go to [cloud.ouraring.com/personal-access-tokens](https://cloud.ouraring.com/personal-access-tokens)
-2. Create a new token
-3. Set `OURA_ACCESS_TOKEN` in your Claude Desktop config (see below)
+**OAuth CLI flow**
 
-**Option B: OAuth CLI Flow**
-
-1. Create an OAuth app at [developer.ouraring.com](https://developer.ouraring.com/applications)
+1. Create an OAuth app at [cloud.ouraring.com/oauth/applications](https://cloud.ouraring.com/oauth/applications)
    - Set Redirect URI to `http://localhost:3000/callback`
+   - Oura asks for Terms of Service and Privacy Policy URLs. For local-only use, any public page you control works; if you deploy remotely (below), this server serves `/terms` and `/privacy` for you.
 2. Run the auth flow:
    ```bash
    export OURA_CLIENT_ID=your_client_id
@@ -56,21 +53,6 @@ npx oura-ring-mcp
 ### 3. Configure Claude Desktop
 
 Add to `claude_desktop_config.json`:
-
-**With Personal Access Token:**
-```json
-{
-  "mcpServers": {
-    "oura": {
-      "command": "npx",
-      "args": ["oura-ring-mcp"],
-      "env": {
-        "OURA_ACCESS_TOKEN": "your_token_here"
-      }
-    }
-  }
-}
-```
 
 **With OAuth (after running `npx oura-ring-mcp auth`):**
 ```json
@@ -181,86 +163,67 @@ Restart Claude Desktop. Requires Node >=18.
 
 ## Remote Deployment (Railway)
 
-Deploy the MCP server for remote access. The server proxies OAuth through Oura, so users authenticate directly with their Oura account — no PAT needed.
+Deploy the MCP server for remote access (Claude.ai, and Claude Desktop/mobile via your connectors). The server proxies OAuth through Oura, so you authenticate with your own Oura account. Tokens are persisted on a volume and refreshed automatically, so the connection survives restarts and redeploys.
 
-### 1. Create an Oura OAuth App
+### 1. Deploy from your fork
 
-1. Go to [Oura OAuth Applications](https://cloud.ouraring.com/oauth/applications)
-2. Create a new application
-3. Set the **Redirect URI** to: `https://your-app.railway.app/oauth/callback`
-4. Note the **Client ID** and **Client Secret**
+Fork this repo, then in Railway: **New Project → Deploy from GitHub repo** (the included `Dockerfile` and `railway.json` are used). In the service's **Settings → Networking**, click **Generate Domain** and note the URL.
 
-### 2. Deploy
+### 2. Add a Volume
 
-```bash
-# Install Railway CLI
-npm install -g @railway/cli
+Oura refresh tokens are single-use, so they must survive redeploys. In the service, add a **Volume** mounted at `/data`.
 
-# Login, init, and deploy
-railway login
-railway init
-railway up
-```
+### 3. Create an Oura OAuth app
 
-### 3. Set Environment Variables
+At [cloud.ouraring.com/oauth/applications](https://cloud.ouraring.com/oauth/applications):
 
-In the Railway dashboard, add:
+| Field | Value |
+|-------|-------|
+| Redirect URI | `https://your-app.up.railway.app/oauth/callback` (must match exactly) |
+| Terms of Service URL | `https://your-app.up.railway.app/terms` |
+| Privacy Policy URL | `https://your-app.up.railway.app/privacy` |
+
+The `/terms` and `/privacy` pages are built into the server (see `src/legal.ts`). They are plain-language templates, **not legal advice**: review them before relying on them. Note the **Client ID** and **Client Secret**.
+
+> Oura limits new API apps to 10 users before approval is required, which is plenty for personal use. Gen3 and newer rings need an active Oura Membership for API access.
+
+### 4. Set Environment Variables
 
 | Variable | Description |
 |----------|-------------|
 | `OURA_CLIENT_ID` | From your Oura OAuth app |
 | `OURA_CLIENT_SECRET` | From your Oura OAuth app |
+| `OURA_MCP_DATA_DIR` | `/data` (the Volume mount path) |
+| `LEGAL_OPERATOR_NAME` | Your name, shown on `/terms` and `/privacy` |
+| `LEGAL_CONTACT_EMAIL` | Contact address shown on `/terms` and `/privacy` |
 | `NODE_ENV` | `production` |
-| `MCP_SECRET` | *(Optional)* Static bearer token for Claude Desktop (`openssl rand -base64 32`) |
-| `OURA_ACCESS_TOKEN` | *(Optional)* PAT fallback if not using OAuth (`MCP_SECRET` required) |
+| `MCP_SECRET` | *(Optional)* Static bearer token for non-OAuth MCP clients. API calls still require you to have completed the OAuth flow once. |
 
-Railway automatically sets `PORT` and `RAILWAY_PUBLIC_DOMAIN`.
+Railway automatically sets `PORT` and `RAILWAY_PUBLIC_DOMAIN`. Redeploy after setting them and check `https://your-app.up.railway.app/health`.
 
-### 4. Connect from Claude.ai
+### 5. Connect from Claude.ai
 
-Use the **connector** in Claude.ai:
-1. Go to Settings > MCP Connectors > Add
-2. Enter your server URL: `https://your-app.railway.app` (without `/mcp`)
+1. Go to Settings > Connectors > Add custom connector
+2. Enter your server URL: `https://your-app.up.railway.app` (without `/mcp`)
 3. Leave OAuth Client ID and Secret empty (dynamic registration handles it)
 4. You'll be redirected to Oura to authorize access to your data
 
-### 5. Connect from Claude Desktop
+Connectors added in Claude.ai are available in Claude Desktop and the mobile apps through your account.
 
-For Claude Desktop, use `MCP_SECRET` + `OURA_ACCESS_TOKEN`:
-
-```json
-{
-  "mcpServers": {
-    "oura-remote": {
-      "url": "https://your-app.railway.app/mcp",
-      "headers": {
-        "Authorization": "Bearer your_mcp_secret_here"
-      }
-    }
-  }
-}
-```
+If the connector ever reports an authorization error (for example after you revoke access in Oura), remove and re-add it to re-authorize.
 
 ### Local Testing
 
 ```bash
-# With Oura OAuth (full flow)
-OURA_CLIENT_ID=your_id OURA_CLIENT_SECRET=your_secret pnpm start:http
+# With Oura OAuth (full flow); use a temp dir for tokens
+OURA_MCP_DATA_DIR=/tmp/oura-data OURA_CLIENT_ID=your_id OURA_CLIENT_SECRET=your_secret pnpm start:http
 
-# With static secret only (requires OURA_ACCESS_TOKEN)
-OURA_ACCESS_TOKEN=your_pat MCP_SECRET=test-secret pnpm start:http
-
-# Verify health endpoint
+# Verify health endpoint and legal pages
 curl http://localhost:3000/health
+curl http://localhost:3000/privacy
 
 # Check OAuth metadata (only available when OURA_CLIENT_ID is set)
 curl http://localhost:3000/.well-known/oauth-authorization-server
-
-# Test authenticated request (with static secret)
-curl -X POST http://localhost:3000/mcp \
-  -H "Authorization: Bearer test-secret" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{}},"id":1}'
 ```
 
 ## Contributing

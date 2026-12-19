@@ -47,8 +47,16 @@ export interface OuraResponse<T> {
   next_token?: string | null;
 }
 
+/**
+ * Supplies a currently-valid access token. Called before each request;
+ * `force` is true after a 401 so the provider can refresh immediately.
+ * Returns null if no token is available (fall back to the static token).
+ */
+export type TokenProvider = (force?: boolean) => Promise<string | null>;
+
 export class OuraClient {
   private accessToken: string;
+  private tokenProvider?: TokenProvider;
 
   constructor(config: OuraClientConfig) {
     this.accessToken = config.accessToken;
@@ -59,6 +67,14 @@ export class OuraClient {
    */
   setAccessToken(token: string): void {
     this.accessToken = token;
+  }
+
+  /**
+   * Use a dynamic token source (e.g. a refreshing OAuth token manager)
+   * instead of the static token.
+   */
+  setTokenProvider(provider: TokenProvider): void {
+    this.tokenProvider = provider;
   }
 
   private async fetch<T>(
@@ -73,11 +89,24 @@ export class OuraClient {
       });
     }
 
-    const response = await fetch(url.toString(), {
-      headers: {
-        Authorization: `Bearer ${this.accessToken}`,
-      },
-    });
+    const request = async (token: string) =>
+      fetch(url.toString(), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+    let token = this.accessToken;
+    if (this.tokenProvider) {
+      token = (await this.tokenProvider()) ?? token;
+    }
+    let response = await request(token);
+
+    // Expired/revoked token: refresh once and retry
+    if (response.status === 401 && this.tokenProvider) {
+      const fresh = await this.tokenProvider(true);
+      if (fresh) {
+        response = await request(fresh);
+      }
+    }
 
     if (!response.ok) {
       const body = await response.text();
